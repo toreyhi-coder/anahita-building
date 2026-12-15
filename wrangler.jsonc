@@ -10,6 +10,13 @@
 	"vars": {
 		"VALUE_FROM_CLOUDFLARE": "Hello from Hono/CF"
 	},
+"d1_databases": [
+  {
+    "binding": "DB",
+    "database_name": "anahita-building-db",
+    "database_id": "663d7a80-500e-4512-959d-976c9a298986"
+  }
+],
 	"observability": {
 		"enabled": true
 	},
