@@ -9,17 +9,20 @@ export function meta({}: Route.MetaArgs) {
 }
 
 const units = [
-	{ number: 1, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت تأیید شده" },
-	{ number: 2, charge: "۱٬۵۰۰٬۰۰۰", status: "در انتظار تأیید" },
-	{ number: 3, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت تأیید شده" },
-	{ number: 4, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت نشده" },
-	{ number: 5, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت تأیید شده" },
-	{ number: 6, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت نشده" },
-	{ number: 7, charge: "۱٬۵۰۰٬۰۰۰", status: "در انتظار تأیید" },
-	{ number: 8, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت تأیید شده" },
-	{ number: 9, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت نشده" },
-	{ number: 10, charge: "۱٬۵۰۰٬۰۰۰", status: "پرداخت تأیید شده" },
+	{ number: 1, charge: 1500000, balance: 0, status: "پرداخت تأیید شده" },
+	{ number: 2, charge: 1500000, balance: -300000, status: "در انتظار تأیید" },
+	{ number: 3, charge: 1500000, balance: 200000, status: "پرداخت تأیید شده" },
+	{ number: 4, charge: 1500000, balance: 0, status: "پرداخت نشده" },
+	{ number: 5, charge: 1500000, balance: -500000, status: "پرداخت تأیید شده" },
+	{ number: 6, charge: 1500000, balance: 150000, status: "پرداخت نشده" },
+	{ number: 7, charge: 1500000, balance: 0, status: "در انتظار تأیید" },
+	{ number: 8, charge: 1500000, balance: -200000, status: "پرداخت تأیید شده" },
+	{ number: 9, charge: 1500000, balance: 100000, status: "پرداخت نشده" },
+	{ number: 10, charge: 1500000, balance: 0, status: "پرداخت تأیید شده" },
 ];
+
+const money = (value: number) =>
+	Math.abs(value).toLocaleString("fa-IR");
 
 export default function Home() {
 	return (
@@ -83,43 +86,57 @@ export default function Home() {
 							<h2 className="text-lg font-black text-[#20264f]">وضعیت شارژ و پرداخت واحدها</h2>
 							<p className="mt-1 text-xs text-slate-500">گزارش یکپارچه ساختمان ـ اطلاعات نمونه</p>
 						</div>
-						<select className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+						<select className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm" defaultValue="آذر ۱۴۰۵">
 							<option>آذر ۱۴۰۵</option>
 							<option>آبان ۱۴۰۵</option>
 							<option>مهر ۱۴۰۵</option>
 						</select>
 					</div>
+
 					<div className="overflow-x-auto">
-						<table className="w-full min-w-[560px] text-right text-sm">
+						<table className="w-full min-w-[850px] text-right text-sm">
 							<thead className="bg-slate-50 text-slate-500">
 								<tr>
 									<th className="rounded-r-lg p-3">واحد</th>
-									<th className="p-3">مبلغ شارژ (ریال)</th>
+									<th className="p-3">شارژ دوره (ریال)</th>
+									<th className="p-3">بدهکار / بستانکار قبلی (ریال)</th>
+									<th className="p-3">مبلغ نهایی قابل پرداخت (ریال)</th>
 									<th className="rounded-l-lg p-3">وضعیت پرداخت</th>
 								</tr>
 							</thead>
 							<tbody>
-								{units.map((unit) => (
-									<tr key={unit.number} className="border-b border-slate-100 last:border-0">
-										<td className="p-3 font-bold">واحد {unit.number}</td>
-										<td className="p-3 tabular-nums">{unit.charge}</td>
-										<td className="p-3">
-											<span className={`rounded-full px-3 py-1 text-xs font-bold ${
-												unit.status === "پرداخت تأیید شده"
-													? "bg-emerald-50 text-emerald-700"
-													: unit.status === "در انتظار تأیید"
-														? "bg-amber-50 text-amber-700"
-														: "bg-rose-50 text-rose-700"
-											}`}>
-												{unit.status === "پرداخت تأیید شده" ? "✓ " : ""}
-												{unit.status}
-											</span>
-										</td>
-									</tr>
-								))}
+								{units.map((unit) => {
+									const total = unit.charge + unit.balance;
+									return (
+										<tr key={unit.number} className="border-b border-slate-100 last:border-0">
+											<td className="p-3 font-bold">واحد {unit.number}</td>
+											<td className="p-3 tabular-nums">{money(unit.charge)}</td>
+											<td className={`p-3 tabular-nums font-bold ${unit.balance < 0 ? "text-emerald-600" : unit.balance > 0 ? "text-rose-600" : "text-slate-400"}`}>
+												{unit.balance === 0 ? "—" : `${unit.balance > 0 ? "+" : "−"}${money(unit.balance)}`}
+												{unit.balance < 0 ? " بستانکار" : unit.balance > 0 ? " بدهکار" : ""}
+											</td>
+											<td className="p-3 font-black tabular-nums">{money(total)}</td>
+											<td className="p-3">
+												<span className={`rounded-full px-3 py-1 text-xs font-bold ${
+													unit.status === "پرداخت تأیید شده"
+														? "bg-emerald-50 text-emerald-700"
+														: unit.status === "در انتظار تأیید"
+															? "bg-amber-50 text-amber-700"
+															: "bg-rose-50 text-rose-700"
+												}`}>
+													{unit.status === "پرداخت تأیید شده" ? "✓ " : ""}
+													{unit.status}
+												</span>
+											</td>
+										</tr>
+									);
+								})}
 							</tbody>
 						</table>
 					</div>
+					<p className="mt-4 text-xs text-slate-400">
+						مبالغ بدهکاری به شارژ اضافه و مبالغ بستانکاری از شارژ کسر می‌شوند. ارقام این جدول صرفاً نمایشی هستند.
+					</p>
 				</div>
 
 				<div className="grid gap-5 xl:grid-cols-2">
