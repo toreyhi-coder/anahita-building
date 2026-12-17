@@ -181,17 +181,62 @@ function clearSessionCookie(c: any) {
 	);
 }
 
+// بررسی اعتبار نشست کاربر
+async function getAuthenticatedUser(c: any) {
+	const token = getCookie(c, "anahita_session");
+
+	if (!token || !c.env.SESSION_SECRET) {
+		return null;
+	}
+
+	const tokenHash = await hashSessionToken(
+		token,
+		c.env.SESSION_SECRET
+	);
+
+	return await c.env.DB.prepare(`
+		SELECT
+			u.id,
+			u.username,
+			u.full_name,
+			u.role
+		FROM user_sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = ?
+		  AND s.revoked_at IS NULL
+		  AND s.expires_at > ?
+		  AND u.status = 'active'
+		LIMIT 1
+	`).bind(
+		tokenHash,
+		new Date().toISOString()
+	).first();
+}
+
 // راه‌اندازی نخستین حساب مدیر
 app.post("/api/auth/setup", async (c) => {
 	try {
+		if (!c.env.SESSION_SECRET || !c.env.ADMIN_SETUP_SECRET) {
+			return c.json({
+				success: false,
+				message: "تنظیمات امنیتی سرور کامل نیست",
+			}, 500);
+		}
+
 		const setupSecret = c.req.header("X-Admin-Setup-Secret");
 
-		if (!setupSecret || !c.env.ADMIN_SETUP_SECRET) {
-			return c.json({ success: false, message: "درخواست نامعتبر است" }, 400);
+		if (!setupSecret) {
+			return c.json({
+				success: false,
+				message: "درخواست نامعتبر است",
+			}, 400);
 		}
 
 		if (!safeEqual(setupSecret, c.env.ADMIN_SETUP_SECRET)) {
-			return c.json({ success: false, message: "دسترسی غیرمجاز" }, 403);
+			return c.json({
+				success: false,
+				message: "دسترسی غیرمجاز",
+			}, 403);
 		}
 
 		const body = await c.req.json<{
@@ -233,7 +278,11 @@ app.post("/api/auth/setup", async (c) => {
 			WHERE NOT EXISTS (
 				SELECT 1 FROM users
 			)
-		`).bind(username, passwordHash, fullName).run();
+		`).bind(
+			username,
+			passwordHash,
+			fullName
+		).run();
 
 		if (result.meta?.changes !== 1) {
 			return c.json({
@@ -257,6 +306,13 @@ app.post("/api/auth/setup", async (c) => {
 // ورود کاربران
 app.post("/api/auth/login", async (c) => {
 	try {
+		if (!c.env.SESSION_SECRET) {
+			return c.json({
+				success: false,
+				message: "تنظیمات امنیتی سرور کامل نیست",
+			}, 500);
+		}
+
 		const body = await c.req.json<{
 			username: string;
 			password: string;
@@ -322,7 +378,11 @@ app.post("/api/auth/login", async (c) => {
 				expires_at
 			)
 			VALUES (?, ?, ?)
-		`).bind(user.id, tokenHash, expiresAt).run();
+		`).bind(
+			user.id,
+			tokenHash,
+			expiresAt
+		).run();
 
 		setSessionCookie(c, token);
 
@@ -346,52 +406,18 @@ app.post("/api/auth/login", async (c) => {
 // بررسی نشست ورود
 app.get("/api/auth/me", async (c) => {
 	try {
-		const token = getCookie(c, "anahita_session");
-
-		if (!token || !c.env.SESSION_SECRET) {
-			return c.json({ authenticated: false }, 401);
-		}
-
-		const tokenHash = await hashSessionToken(
-			token,
-			c.env.SESSION_SECRET
-		);
-
-		const user = await c.env.DB.prepare(`
-			SELECT
-				u.id,
-				u.username,
-				u.full_name,
-				u.role,
-				u.status
-			FROM user_sessions s
-			JOIN users u ON u.id = s.user_id
-			WHERE s.token_hash = ?
-			  AND s.revoked_at IS NULL
-			  AND s.expires_at > ?
-			  AND u.status = 'active'
-			LIMIT 1
-		`).bind(tokenHash, new Date().toISOString()).first<{
-			id: number;
-			username: string;
-			full_name: string;
-			role: string;
-			status: string;
-		}>();
+		const user = await getAuthenticatedUser(c);
 
 		if (!user) {
 			clearSessionCookie(c);
-			return c.json({ authenticated: false }, 401);
+			return c.json({
+				authenticated: false,
+			}, 401);
 		}
 
 		return c.json({
 			authenticated: true,
-			user: {
-				id: user.id,
-				username: user.username,
-				full_name: user.full_name,
-				role: user.role,
-			},
+			user,
 		});
 	} catch {
 		return c.json({
@@ -406,7 +432,7 @@ app.post("/api/auth/logout", async (c) => {
 	try {
 		const token = getCookie(c, "anahita_session");
 
-		if (token) {
+		if (token && c.env.SESSION_SECRET) {
 			const tokenHash = await hashSessionToken(
 				token,
 				c.env.SESSION_SECRET
@@ -422,7 +448,9 @@ app.post("/api/auth/logout", async (c) => {
 
 		clearSessionCookie(c);
 
-		return c.json({ success: true });
+		return c.json({
+			success: true,
+		});
 	} catch {
 		clearSessionCookie(c);
 		return c.json({
@@ -432,30 +460,18 @@ app.post("/api/auth/logout", async (c) => {
 	}
 });
 
-// دریافت وضعیت اتصال پایگاه داده
-app.get("/api/db-test", async (c) => {
-	try {
-		const result = await c.env.DB
-			.prepare("SELECT 1 AS connection_test")
-			.bind()
-			.first<{ connection_test: number }>();
-
-		return c.json({
-			success: result?.connection_test === 1,
-			database: "anahita-building-db",
-			result,
-		});
-	} catch {
-		return c.json({
-			success: false,
-			message: "D1 connection failed",
-		}, 500);
-	}
-});
-
-// دریافت دوره‌های مالی
+// دریافت دوره‌های مالی - فقط کاربران واردشده
 app.get("/api/charge-periods", async (c) => {
 	try {
+		const user = await getAuthenticatedUser(c);
+
+		if (!user) {
+			return c.json({
+				success: false,
+				message: "برای دسترسی باید وارد سامانه شوید",
+			}, 401);
+		}
+
 		const result = await c.env.DB
 			.prepare(`
 				SELECT id, jalali_year, jalali_month, title
@@ -477,9 +493,18 @@ app.get("/api/charge-periods", async (c) => {
 	}
 });
 
-// دریافت وضعیت مالی واحدها در یک دوره
+// دریافت وضعیت مالی واحدها - فقط کاربران واردشده
 app.get("/api/financial-status/:periodId", async (c) => {
 	try {
+		const user = await getAuthenticatedUser(c);
+
+		if (!user) {
+			return c.json({
+				success: false,
+				message: "برای دسترسی باید وارد سامانه شوید",
+			}, 401);
+		}
+
 		const periodId = Number(c.req.param("periodId"));
 
 		if (!Number.isInteger(periodId) || periodId <= 0) {
