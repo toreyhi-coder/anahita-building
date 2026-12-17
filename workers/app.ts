@@ -25,11 +25,19 @@ type Bindings = {
 	ADMIN_SETUP_SECRET: string;
 };
 
+type LoginAttempt = {
+	failed_attempts: number;
+	locked_until: string | null;
+};
+
 const app = new Hono<{ Bindings: Bindings }>();
 
 const encoder = new TextEncoder();
 const ITERATIONS = 310000;
 const SESSION_DAYS = 7;
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_WINDOW_MINUTES = 15;
+const LOGIN_LOCK_MINUTES = 15;
 
 function toBase64Url(bytes: Uint8Array): string {
 	let binary = "";
@@ -157,6 +165,109 @@ async function hashSessionToken(
 	);
 
 	return toBase64Url(new Uint8Array(signature));
+}
+
+// ساخت شناسه هش‌شده برای IP؛ خود IP ذخیره نمی‌شود
+async function getLoginAttemptKey(
+	ip: string,
+	secret: string
+): Promise<string> {
+	return await hashSessionToken(
+		`login-ip:${ip}`,
+		secret
+	);
+}
+
+// بررسی مسدود بودن IP
+async function getLoginLock(
+	c: any,
+	attemptKey: string
+): Promise<LoginAttempt | null> {
+	return await c.env.DB.prepare(`
+		SELECT failed_attempts, locked_until
+		FROM auth_login_attempts
+		WHERE attempt_key = ?
+		LIMIT 1
+	`).bind(attemptKey).first<LoginAttempt>();
+}
+
+// ثبت تلاش ناموفق و اعمال محدودیت
+async function recordFailedLogin(
+	c: any,
+	attemptKey: string
+): Promise<LoginAttempt> {
+	const now = new Date();
+	const nowIso = now.toISOString();
+
+	const windowStart = new Date(
+		now.getTime() - LOGIN_WINDOW_MINUTES * 60 * 1000
+	).toISOString();
+
+	const lockUntil = new Date(
+		now.getTime() + LOGIN_LOCK_MINUTES * 60 * 1000
+	).toISOString();
+
+	await c.env.DB.prepare(`
+		INSERT INTO auth_login_attempts (
+			attempt_key,
+			failed_attempts,
+			window_started_at,
+			locked_until,
+			updated_at
+		)
+		VALUES (?, 1, ?, NULL, CURRENT_TIMESTAMP)
+		ON CONFLICT(attempt_key) DO UPDATE SET
+			failed_attempts = CASE
+				WHEN auth_login_attempts.window_started_at <= ?
+				THEN 1
+				ELSE auth_login_attempts.failed_attempts + 1
+			END,
+			window_started_at = CASE
+				WHEN auth_login_attempts.window_started_at <= ?
+				THEN excluded.window_started_at
+				ELSE auth_login_attempts.window_started_at
+			END,
+			locked_until = CASE
+				WHEN (
+					CASE
+						WHEN auth_login_attempts.window_started_at <= ?
+						THEN 1
+						ELSE auth_login_attempts.failed_attempts + 1
+					END
+				) >= ?
+				THEN ?
+				ELSE NULL
+			END,
+			updated_at = CURRENT_TIMESTAMP
+	`).bind(
+		attemptKey,
+		nowIso,
+		windowStart,
+		windowStart,
+		windowStart,
+		MAX_LOGIN_ATTEMPTS,
+		lockUntil
+	).run();
+
+	const result = await getLoginLock(c, attemptKey);
+
+	return result ?? {
+		failed_attempts: 1,
+		locked_until: null,
+	};
+}
+
+function getRetryAfterSeconds(
+	lockedUntil: string | null
+): number {
+	if (!lockedUntil) return 0;
+
+	return Math.max(
+		1,
+		Math.ceil(
+			(Date.parse(lockedUntil) - Date.now()) / 1000
+		)
+	);
 }
 
 function getCookie(c: any, name: string): string | null {
@@ -303,7 +414,7 @@ app.post("/api/auth/setup", async (c) => {
 	}
 });
 
-// ورود کاربران
+// ورود کاربران با محدودسازی تلاش‌های ناموفق
 app.post("/api/auth/login", async (c) => {
 	try {
 		if (!c.env.SESSION_SECRET) {
@@ -314,44 +425,94 @@ app.post("/api/auth/login", async (c) => {
 		}
 
 		const body = await c.req.json<{
-			username: string;
-			password: string;
+			username?: string;
+			password?: string;
 		}>();
 
-		const username = body.username?.trim().toLowerCase();
-		const password = body.password;
+		const username = typeof body.username === "string"
+			? body.username.trim().toLowerCase()
+			: "";
+
+		const password = typeof body.password === "string"
+			? body.password
+			: "";
+
+		const clientIp =
+			c.req.header("CF-Connecting-IP") ?? "unknown";
+
+		const attemptKey = await getLoginAttemptKey(
+			clientIp,
+			c.env.SESSION_SECRET
+		);
+
+		// بررسی مسدود بودن IP پیش از پردازش رمز عبور
+		const currentAttempt = await getLoginLock(
+			c,
+			attemptKey
+		);
 
 		if (
-			!username ||
-			typeof password !== "string" ||
-			password.length > 128
+			currentAttempt?.locked_until &&
+			Date.parse(currentAttempt.locked_until) > Date.now()
 		) {
 			return c.json({
 				success: false,
-				message: "نام کاربری یا رمز عبور نادرست است",
-			}, 401);
+				message: "تعداد تلاش‌های ناموفق بیش از حد مجاز است. بعداً دوباره تلاش کنید.",
+				retry_after_seconds: getRetryAfterSeconds(
+					currentAttempt.locked_until
+				),
+			}, 429);
 		}
 
-		const user = await c.env.DB.prepare(`
-			SELECT id, username, full_name, password_hash, role, status
-			FROM users
-			WHERE username = ?
-			LIMIT 1
-		`).bind(username).first<{
+		let user: {
 			id: number;
 			username: string;
 			full_name: string;
 			password_hash: string | null;
 			role: string;
 			status: string;
-		}>();
+		} | null = null;
 
-		if (
-			!user ||
-			!user.password_hash ||
-			user.status !== "active" ||
-			!(await verifyPassword(password, user.password_hash))
-		) {
+		if (/^[a-z0-9._-]{3,32}$/.test(username)) {
+			user = await c.env.DB.prepare(`
+				SELECT id, username, full_name, password_hash, role, status
+				FROM users
+				WHERE username = ?
+				LIMIT 1
+			`).bind(username).first<{
+				id: number;
+				username: string;
+				full_name: string;
+				password_hash: string | null;
+				role: string;
+				status: string;
+			}>();
+		}
+
+		const validLogin =
+			!!user &&
+			!!user.password_hash &&
+			user.status === "active" &&
+			password.length > 0 &&
+			password.length <= 128 &&
+			await verifyPassword(password, user.password_hash);
+
+		if (!validLogin || !user) {
+			const attempt = await recordFailedLogin(
+				c,
+				attemptKey
+			);
+
+			if (attempt.locked_until) {
+				return c.json({
+					success: false,
+					message: "تعداد تلاش‌های ناموفق بیش از حد مجاز است. ورود موقتاً مسدود شد.",
+					retry_after_seconds: getRetryAfterSeconds(
+						attempt.locked_until
+					),
+				}, 429);
+			}
+
 			return c.json({
 				success: false,
 				message: "نام کاربری یا رمز عبور نادرست است",
@@ -383,6 +544,12 @@ app.post("/api/auth/login", async (c) => {
 			tokenHash,
 			expiresAt
 		).run();
+
+		// پاک‌سازی شمارنده پس از ورود موفق
+		await c.env.DB.prepare(`
+			DELETE FROM auth_login_attempts
+			WHERE attempt_key = ?
+		`).bind(attemptKey).run();
 
 		setSessionCookie(c, token);
 
