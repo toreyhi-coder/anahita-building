@@ -2,26 +2,442 @@
 import { Hono } from "hono";
 import { createRequestHandler } from "react-router";
 
-type Bindings = {
-	DB: {
-		prepare: (query: string) => {
-			bind: (...values: (string | number)[]) => {
-				all: <T = unknown>() => Promise<{
-					results: T[];
-				}>;
-			};
-			first: <T = unknown>() => Promise<T | null>;
-		};
+type D1Result = {
+	results: any[];
+	meta?: {
+		changes?: number;
 	};
 };
 
+type Bindings = {
+	DB: {
+		prepare: (query: string) => {
+			bind: (...values: any[]) => {
+				all: <T = unknown>() => Promise<{
+					results: T[];
+				}>;
+				first: <T = unknown>() => Promise<T | null>;
+				run: () => Promise<D1Result>;
+			};
+		};
+	};
+	SESSION_SECRET: string;
+	ADMIN_SETUP_SECRET: string;
+};
+
 const app = new Hono<{ Bindings: Bindings }>();
+
+const encoder = new TextEncoder();
+const ITERATIONS = 310000;
+const SESSION_DAYS = 7;
+
+function toBase64Url(bytes: Uint8Array): string {
+	let binary = "";
+	for (const byte of bytes) {
+		binary += String.fromCharCode(byte);
+	}
+	return btoa(binary)
+		.replace(/\+/g, "-")
+		.replace(/\//g, "_")
+		.replace(/=+$/g, "");
+}
+
+function fromBase64Url(value: string): Uint8Array {
+	const base64 = value
+		.replace(/-/g, "+")
+		.replace(/_/g, "/");
+	const binary = atob(base64);
+	return Uint8Array.from(binary, c => c.charCodeAt(0));
+}
+
+function safeEqual(a: string, b: string): boolean {
+	const x = encoder.encode(a);
+	const y = encoder.encode(b);
+	let diff = x.length ^ y.length;
+	const length = Math.max(x.length, y.length);
+
+	for (let i = 0; i < length; i++) {
+		diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+	}
+
+	return diff === 0;
+}
+
+async function hashPassword(password: string): Promise<string> {
+	const salt = crypto.getRandomValues(new Uint8Array(16));
+
+	const key = await crypto.subtle.importKey(
+		"raw",
+		encoder.encode(password),
+		"PBKDF2",
+		false,
+		["deriveBits"]
+	);
+
+	const bits = await crypto.subtle.deriveBits(
+		{
+			name: "PBKDF2",
+			salt,
+			iterations: ITERATIONS,
+			hash: "SHA-256",
+		},
+		key,
+		256
+	);
+
+	return [
+		"pbkdf2",
+		ITERATIONS,
+		toBase64Url(salt),
+		toBase64Url(new Uint8Array(bits)),
+	].join("$");
+}
+
+async function verifyPassword(
+	password: string,
+	stored: string
+): Promise<boolean> {
+	try {
+		const [algorithm, iterationsText, saltText, hashText] =
+			stored.split("$");
+
+		if (algorithm !== "pbkdf2") return false;
+
+		const iterations = Number(iterationsText);
+		if (
+			!Number.isInteger(iterations) ||
+			iterations < 100000 ||
+			iterations > 1000000
+		) return false;
+
+		const key = await crypto.subtle.importKey(
+			"raw",
+			encoder.encode(password),
+			"PBKDF2",
+			false,
+			["deriveBits"]
+		);
+
+		const bits = await crypto.subtle.deriveBits(
+			{
+				name: "PBKDF2",
+				salt: fromBase64Url(saltText),
+				iterations,
+				hash: "SHA-256",
+			},
+			key,
+			256
+		);
+
+		return safeEqual(
+			toBase64Url(new Uint8Array(bits)),
+			hashText
+		);
+	} catch {
+		return false;
+	}
+}
+
+async function hashSessionToken(
+	token: string,
+	secret: string
+): Promise<string> {
+	const key = await crypto.subtle.importKey(
+		"raw",
+		encoder.encode(secret),
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"]
+	);
+
+	const signature = await crypto.subtle.sign(
+		"HMAC",
+		key,
+		encoder.encode(token)
+	);
+
+	return toBase64Url(new Uint8Array(signature));
+}
+
+function getCookie(c: any, name: string): string | null {
+	const cookie = c.req.header("Cookie") ?? "";
+	const match = cookie.match(
+		new RegExp(`(?:^|;\\s*)${name}=([^;]*)`)
+	);
+	return match ? decodeURIComponent(match[1]) : null;
+}
+
+function setSessionCookie(c: any, token: string) {
+	c.header(
+		"Set-Cookie",
+		`anahita_session=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${SESSION_DAYS * 86400}`
+	);
+}
+
+function clearSessionCookie(c: any) {
+	c.header(
+		"Set-Cookie",
+		"anahita_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+	);
+}
+
+// راه‌اندازی نخستین حساب مدیر
+app.post("/api/auth/setup", async (c) => {
+	try {
+		const setupSecret = c.req.header("X-Admin-Setup-Secret");
+
+		if (!setupSecret || !c.env.ADMIN_SETUP_SECRET) {
+			return c.json({ success: false, message: "درخواست نامعتبر است" }, 400);
+		}
+
+		if (!safeEqual(setupSecret, c.env.ADMIN_SETUP_SECRET)) {
+			return c.json({ success: false, message: "دسترسی غیرمجاز" }, 403);
+		}
+
+		const body = await c.req.json<{
+			username: string;
+			password: string;
+			full_name: string;
+		}>();
+
+		const username = body.username?.trim().toLowerCase();
+		const fullName = body.full_name?.trim();
+		const password = body.password;
+
+		if (
+			!username ||
+			!/^[a-z0-9._-]{3,32}$/.test(username) ||
+			!fullName ||
+			fullName.length > 100 ||
+			typeof password !== "string" ||
+			password.length < 12 ||
+			password.length > 128
+		) {
+			return c.json({
+				success: false,
+				message: "اطلاعات واردشده معتبر نیست",
+			}, 400);
+		}
+
+		const passwordHash = await hashPassword(password);
+
+		const result = await c.env.DB.prepare(`
+			INSERT INTO users (
+				username,
+				password_hash,
+				full_name,
+				role,
+				status
+			)
+			SELECT ?, ?, ?, 'admin', 'active'
+			WHERE NOT EXISTS (
+				SELECT 1 FROM users
+			)
+		`).bind(username, passwordHash, fullName).run();
+
+		if (result.meta?.changes !== 1) {
+			return c.json({
+				success: false,
+				message: "راه‌اندازی قبلاً انجام شده است",
+			}, 409);
+		}
+
+		return c.json({
+			success: true,
+			message: "حساب مدیر اصلی ایجاد شد",
+		});
+	} catch {
+		return c.json({
+			success: false,
+			message: "خطا در راه‌اندازی حساب مدیر",
+		}, 500);
+	}
+});
+
+// ورود کاربران
+app.post("/api/auth/login", async (c) => {
+	try {
+		const body = await c.req.json<{
+			username: string;
+			password: string;
+		}>();
+
+		const username = body.username?.trim().toLowerCase();
+		const password = body.password;
+
+		if (
+			!username ||
+			typeof password !== "string" ||
+			password.length > 128
+		) {
+			return c.json({
+				success: false,
+				message: "نام کاربری یا رمز عبور نادرست است",
+			}, 401);
+		}
+
+		const user = await c.env.DB.prepare(`
+			SELECT id, username, full_name, password_hash, role, status
+			FROM users
+			WHERE username = ?
+			LIMIT 1
+		`).bind(username).first<{
+			id: number;
+			username: string;
+			full_name: string;
+			password_hash: string | null;
+			role: string;
+			status: string;
+		}>();
+
+		if (
+			!user ||
+			!user.password_hash ||
+			user.status !== "active" ||
+			!(await verifyPassword(password, user.password_hash))
+		) {
+			return c.json({
+				success: false,
+				message: "نام کاربری یا رمز عبور نادرست است",
+			}, 401);
+		}
+
+		const token = toBase64Url(
+			crypto.getRandomValues(new Uint8Array(32))
+		);
+
+		const tokenHash = await hashSessionToken(
+			token,
+			c.env.SESSION_SECRET
+		);
+
+		const expiresAt = new Date(
+			Date.now() + SESSION_DAYS * 86400000
+		).toISOString();
+
+		await c.env.DB.prepare(`
+			INSERT INTO user_sessions (
+				user_id,
+				token_hash,
+				expires_at
+			)
+			VALUES (?, ?, ?)
+		`).bind(user.id, tokenHash, expiresAt).run();
+
+		setSessionCookie(c, token);
+
+		return c.json({
+			success: true,
+			user: {
+				id: user.id,
+				username: user.username,
+				full_name: user.full_name,
+				role: user.role,
+			},
+		});
+	} catch {
+		return c.json({
+			success: false,
+			message: "خطا در ورود به سامانه",
+		}, 500);
+	}
+});
+
+// بررسی نشست ورود
+app.get("/api/auth/me", async (c) => {
+	try {
+		const token = getCookie(c, "anahita_session");
+
+		if (!token || !c.env.SESSION_SECRET) {
+			return c.json({ authenticated: false }, 401);
+		}
+
+		const tokenHash = await hashSessionToken(
+			token,
+			c.env.SESSION_SECRET
+		);
+
+		const user = await c.env.DB.prepare(`
+			SELECT
+				u.id,
+				u.username,
+				u.full_name,
+				u.role,
+				u.status
+			FROM user_sessions s
+			JOIN users u ON u.id = s.user_id
+			WHERE s.token_hash = ?
+			  AND s.revoked_at IS NULL
+			  AND s.expires_at > ?
+			  AND u.status = 'active'
+			LIMIT 1
+		`).bind(tokenHash, new Date().toISOString()).first<{
+			id: number;
+			username: string;
+			full_name: string;
+			role: string;
+			status: string;
+		}>();
+
+		if (!user) {
+			clearSessionCookie(c);
+			return c.json({ authenticated: false }, 401);
+		}
+
+		return c.json({
+			authenticated: true,
+			user: {
+				id: user.id,
+				username: user.username,
+				full_name: user.full_name,
+				role: user.role,
+			},
+		});
+	} catch {
+		return c.json({
+			authenticated: false,
+			message: "خطا در بررسی نشست",
+		}, 500);
+	}
+});
+
+// خروج از حساب
+app.post("/api/auth/logout", async (c) => {
+	try {
+		const token = getCookie(c, "anahita_session");
+
+		if (token) {
+			const tokenHash = await hashSessionToken(
+				token,
+				c.env.SESSION_SECRET
+			);
+
+			await c.env.DB.prepare(`
+				UPDATE user_sessions
+				SET revoked_at = CURRENT_TIMESTAMP
+				WHERE token_hash = ?
+				  AND revoked_at IS NULL
+			`).bind(tokenHash).run();
+		}
+
+		clearSessionCookie(c);
+
+		return c.json({ success: true });
+	} catch {
+		clearSessionCookie(c);
+		return c.json({
+			success: false,
+			message: "خطا در خروج از حساب",
+		}, 500);
+	}
+});
 
 // دریافت وضعیت اتصال پایگاه داده
 app.get("/api/db-test", async (c) => {
 	try {
 		const result = await c.env.DB
 			.prepare("SELECT 1 AS connection_test")
+			.bind()
 			.first<{ connection_test: number }>();
 
 		return c.json({
@@ -103,6 +519,7 @@ app.get("/api/financial-status/:periodId", async (c) => {
 		}, 500);
 	}
 });
+
 // React Router handler
 app.get("*", (c) => {
 	const requestHandler = createRequestHandler(
