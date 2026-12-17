@@ -75,10 +75,18 @@ app.get("/api/financial-status/:periodId", async (c) => {
 
 		const result = await c.env.DB
 			.prepare(`
-				SELECT *
-				FROM vw_unit_financial_status
-				WHERE period_id = ?
-				ORDER BY unit_number
+				SELECT
+					v.*,
+					COALESCE((
+						SELECT SUM(p.amount)
+						FROM unit_payments p
+						WHERE p.unit_id = v.unit_id
+						  AND p.period_id = v.period_id
+						  AND p.status = 'pending'
+					), 0) AS pending_payments
+				FROM vw_unit_financial_status v
+				WHERE v.period_id = ?
+				ORDER BY v.unit_number
 			`)
 			.bind(periodId)
 			.all();
@@ -95,7 +103,6 @@ app.get("/api/financial-status/:periodId", async (c) => {
 		}, 500);
 	}
 });
-
 // React Router handler
 app.get("*", (c) => {
 	const requestHandler = createRequestHandler(
