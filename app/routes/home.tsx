@@ -20,7 +20,10 @@ type UnitFinancial = {
 	current_credit: number;
 	approved_payments: number;
 	remaining_balance: number;
+	pending_payments: number;
 };
+
+type PaymentStatus = "paid" | "pending" | "unpaid" | "empty" | "credit";
 
 export function meta({}: Route.MetaArgs) {
 	return [
@@ -31,6 +34,44 @@ export function meta({}: Route.MetaArgs) {
 
 const money = (value: number) =>
 	Math.abs(value).toLocaleString("fa-IR");
+
+function getStatus(unit: UnitFinancial): PaymentStatus {
+	const hasCharge =
+		unit.opening_balance !== 0 ||
+		unit.charge_amount > 0 ||
+		unit.current_debit > 0 ||
+		unit.current_credit > 0 ||
+		unit.approved_payments > 0;
+
+	if (unit.pending_payments > 0) return "pending";
+	if (unit.remaining_balance < 0) return "credit";
+	if (unit.remaining_balance === 0 && hasCharge) return "paid";
+	if (unit.remaining_balance > 0) return "unpaid";
+	return "empty";
+}
+
+const statusInfo: Record<PaymentStatus, { label: string; className: string }> = {
+	paid: {
+		label: "✓ تسویه‌شده",
+		className: "bg-emerald-50 text-emerald-700",
+	},
+	pending: {
+		label: "◷ در انتظار تأیید",
+		className: "bg-amber-50 text-amber-700",
+	},
+	unpaid: {
+		label: "● پرداخت‌نشده",
+		className: "bg-rose-50 text-rose-700",
+	},
+	empty: {
+		label: "بدون شارژ",
+		className: "bg-slate-100 text-slate-500",
+	},
+	credit: {
+		label: "بستانکار",
+		className: "bg-blue-50 text-blue-700",
+	},
+};
 
 export default function Home() {
 	const [periods, setPeriods] = useState<Period[]>([]);
@@ -75,16 +116,15 @@ export default function Home() {
 	}, [selectedPeriod]);
 
 	const paidCount = units.filter(
-		(unit) =>
-			unit.charge_amount +
-				unit.opening_balance +
-				unit.current_debit -
-				unit.current_credit > 0 &&
-			unit.remaining_balance <= 0
+		(unit) => getStatus(unit) === "paid"
+	).length;
+
+	const pendingCount = units.filter(
+		(unit) => getStatus(unit) === "pending"
 	).length;
 
 	const debtCount = units.filter(
-		(unit) => unit.remaining_balance > 0
+		(unit) => getStatus(unit) === "unpaid"
 	).length;
 
 	const totalRemaining = units.reduce(
@@ -135,17 +175,17 @@ export default function Home() {
 					<div className="rounded-2xl bg-white p-5 shadow-sm">
 						<p className="text-sm text-slate-500">واحدهای تسویه‌شده</p>
 						<p className="mt-3 text-3xl font-black text-emerald-600">{paidCount} از ۱۰</p>
-						<p className="mt-2 text-xs text-slate-400">بر اساس مانده محاسبه‌شده</p>
+						<p className="mt-2 text-xs text-slate-400">پرداخت‌های تسویه‌شده</p>
 					</div>
 					<div className="rounded-2xl bg-white p-5 shadow-sm">
 						<p className="text-sm text-slate-500">واحدهای بدهکار</p>
 						<p className="mt-3 text-3xl font-black text-rose-500">{debtCount} واحد</p>
-						<p className="mt-2 text-xs text-slate-400">دارای مانده مثبت</p>
+						<p className="mt-2 text-xs text-slate-400">دارای مانده بدهی</p>
 					</div>
 					<div className="rounded-2xl bg-white p-5 shadow-sm">
-						<p className="text-sm text-slate-500">تعداد واحدها</p>
-						<p className="mt-3 text-3xl font-black text-[#5142a0]">{units.length} واحد</p>
-						<p className="mt-2 text-xs text-slate-400">اطلاعات دریافتی از پایگاه داده</p>
+						<p className="text-sm text-slate-500">در انتظار تأیید</p>
+						<p className="mt-3 text-3xl font-black text-amber-600">{pendingCount} واحد</p>
+						<p className="mt-2 text-xs text-slate-400">پرداخت‌های بررسی‌نشده</p>
 					</div>
 				</div>
 
@@ -178,7 +218,7 @@ export default function Home() {
 						<p className="py-8 text-center text-sm text-slate-500">در حال دریافت اطلاعات...</p>
 					) : (
 						<div className="overflow-x-auto">
-							<table className="w-full min-w-[850px] text-right text-sm">
+							<table className="w-full min-w-[980px] text-right text-sm">
 								<thead className="bg-slate-50 text-slate-500">
 									<tr>
 										<th className="rounded-r-lg p-3">واحد</th>
@@ -186,24 +226,42 @@ export default function Home() {
 										<th className="p-3">مانده قبلی (ریال)</th>
 										<th className="p-3">بدهکاری دوره</th>
 										<th className="p-3">بستانکاری دوره</th>
-										<th className="p-3">مبلغ پرداخت‌شده</th>
+										<th className="p-3">پرداخت تأییدشده</th>
 										<th className="p-3">مانده نهایی (ریال)</th>
+										<th className="rounded-l-lg p-3">وضعیت</th>
 									</tr>
 								</thead>
 								<tbody>
-									{units.map((unit) => (
-										<tr key={unit.unit_id} className="border-b border-slate-100 last:border-0">
-											<td className="p-3 font-bold">واحد {unit.unit_number}</td>
-											<td className="p-3 tabular-nums">{money(unit.charge_amount)}</td>
-											<td className={`p-3 tabular-nums font-bold ${unit.opening_balance < 0 ? "text-emerald-600" : unit.opening_balance > 0 ? "text-rose-600" : "text-slate-400"}`}>
-												{unit.opening_balance === 0 ? "—" : `${unit.opening_balance > 0 ? "+" : "−"}${money(unit.opening_balance)}`}
-											</td>
-											<td className="p-3 tabular-nums">{money(unit.current_debit)}</td>
-											<td className="p-3 tabular-nums">{money(unit.current_credit)}</td>
-											<td className="p-3 tabular-nums text-emerald-700">{money(unit.approved_payments)}</td>
-											<td className="p-3 font-black tabular-nums">{unit.remaining_balance < 0 ? `بستانکار ${money(unit.remaining_balance)}` : money(unit.remaining_balance)}</td>
-										</tr>
-									))}
+									{units.map((unit) => {
+										const status = getStatus(unit);
+										return (
+											<tr key={unit.unit_id} className="border-b border-slate-100 last:border-0">
+												<td className="p-3 font-bold">واحد {unit.unit_number}</td>
+												<td className="p-3 tabular-nums">{money(unit.charge_amount)}</td>
+												<td className={`p-3 tabular-nums font-bold ${unit.opening_balance < 0 ? "text-emerald-600" : unit.opening_balance > 0 ? "text-rose-600" : "text-slate-400"}`}>
+													{unit.opening_balance === 0 ? "—" : `${unit.opening_balance > 0 ? "+" : "−"}${money(unit.opening_balance)}`}
+												</td>
+												<td className="p-3 tabular-nums">{money(unit.current_debit)}</td>
+												<td className="p-3 tabular-nums">{money(unit.current_credit)}</td>
+												<td className="p-3 tabular-nums text-emerald-700">{money(unit.approved_payments)}</td>
+												<td className="p-3 font-black tabular-nums">
+													{unit.remaining_balance < 0
+														? `بستانکار ${money(unit.remaining_balance)}`
+														: money(unit.remaining_balance)}
+												</td>
+												<td className="p-3">
+													<span className={`inline-block whitespace-nowrap rounded-full px-3 py-1 text-xs font-bold ${statusInfo[status].className}`}>
+														{statusInfo[status].label}
+													</span>
+													{unit.pending_payments > 0 && (
+														<p className="mt-1 text-xs text-amber-700">
+															مبلغ در انتظار: {money(unit.pending_payments)} ریال
+														</p>
+													)}
+												</td>
+											</tr>
+										);
+									})}
 								</tbody>
 							</table>
 							{units.length === 0 && (
@@ -212,7 +270,7 @@ export default function Home() {
 						</div>
 					)}
 					<p className="mt-4 text-xs text-slate-400">
-						پرداخت‌های تأییدشده در محاسبه منظور می‌شوند. مبالغ این جدول از اطلاعات ثبت‌شده در پایگاه داده دریافت می‌شوند.
+						پرداخت‌های ثبت‌شده تا زمان تأیید مدیر، تسویه‌شده محسوب نمی‌شوند.
 					</p>
 				</div>
 
